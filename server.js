@@ -1,109 +1,295 @@
-import express from "express";
-import cors from "cors";
-import { createServer } from "node:http";
-import { Server } from "socket.io";
-import { randomBytes } from "node:crypto";
+'use strict';
+/*
+  Bots Strike server: accounts + room list over Socket.IO.
 
-const app = express();
-app.use(cors({ origin: process.env.ALLOWED_ORIGIN?.split(",") ?? "*" }));
-app.get("/", (_req, res) => res.json({ ok: true, service: "Bots Strike online", version: 1 }));
-app.get("/health", (_req, res) => res.status(200).send("ok"));
+  Environment variables (set them in Render -> Environment):
+    DATABASE_URL  Postgres connection string. Without it accounts are kept in a
+                  local file and are LOST on every redeploy/restart.
+    DEV_NICK      developer account nick (e.g. Water)
+    DEV_PASS      developer account password (never put it in the code)
+*/
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
 
-const httpServer = createServer(app);
-const io = new Server(httpServer, {
-  cors: { origin: process.env.ALLOWED_ORIGIN?.split(",") ?? "*", methods: ["GET", "POST"] },
-  transports: ["websocket", "polling"],
-  maxHttpBufferSize: 64 * 1024
-});
+const PORT = process.env.PORT || 3000;
+const DEV_NICK = (process.env.DEV_NICK || '').trim();
+const DEV_PASS = process.env.DEV_PASS || '';
 
-const rooms = new Map();
-const MAX_PLAYERS = 8;
-const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const E = code => Object.assign(new Error(code), { code });
 
-function makeCode() {
-  for (let attempt = 0; attempt < 30; attempt++) {
-    let code = "";
-    const bytes = randomBytes(5);
-    for (const b of bytes) code += CODE_CHARS[b % CODE_CHARS.length];
-    if (!rooms.has(code)) return code;
-  }
-  throw new Error("Could not allocate room");
+// ---------- passwords and tokens ----------
+const scrypt = (pw, salt) => new Promise((res, rej) =>
+    crypto.scrypt(pw, salt, 64, (e, k) => (e ? rej(e) : res(k.toString('hex')))));
+
+async function hashPw(pw) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    return { salt, hash: await scrypt(pw, salt) };
 }
-function safeName(value) {
-  return String(value ?? "Игрок").replace(/[<>]/g, "").trim().slice(0, 18) || "Игрок";
+
+async function checkPw(pw, acc) {
+    const h = await scrypt(pw, acc.salt);
+    return crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(acc.hash, 'hex'));
 }
-function roomInfo(room) {
-  return { code: room.code, players: [...room.players.values()].map(p => ({ id: p.id, name: p.name })), maxPlayers: MAX_PLAYERS };
-}
-function leaveRoom(socket) {
-  const code = socket.data.roomCode;
-  if (!code) return;
-  const room = rooms.get(code);
-  socket.data.roomCode = null;
-  if (!room) return;
-  room.players.delete(socket.id);
-  socket.leave(code);
-  if (room.hostId === socket.id) {
-    io.to(code).emit("room:closed", { reason: "host_left" });
-    for (const id of room.players.keys()) {
-      const s = io.sockets.sockets.get(id);
-      if (s) s.data.roomCode = null;
+
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+
+// ---------- storage ----------
+async function initStore() {
+    if (process.env.DATABASE_URL) {
+        const { Pool } = require('pg');
+        const pool = new Pool({
+            connectionString: process.env.DATABASE_URL,
+            ssl: process.env.PGSSL === 'off' ? false : { rejectUnauthorized: false },
+        });
+        await pool.query(`CREATE TABLE IF NOT EXISTS accounts (
+            nick TEXT PRIMARY KEY, display TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'player', kills INT NOT NULL DEFAULT 0,
+            deaths INT NOT NULL DEFAULT 0, games INT NOT NULL DEFAULT 0, created BIGINT NOT NULL)`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS sessions (
+            th TEXT PRIMARY KEY, nick TEXT NOT NULL REFERENCES accounts(nick) ON DELETE CASCADE,
+            created BIGINT NOT NULL)`);
+        console.log('[store] Postgres: accounts are saved permanently');
+        return {
+            getAcc: async nick => (await pool.query('SELECT * FROM accounts WHERE nick=$1', [nick])).rows[0] || null,
+            createAcc: a => pool.query(
+                'INSERT INTO accounts(nick,display,salt,hash,role,created) VALUES($1,$2,$3,$4,$5,$6)',
+                [a.nick, a.display, a.salt, a.hash, a.role, Date.now()]),
+            setAuth: (nick, display, salt, hash, role) => pool.query(
+                'UPDATE accounts SET display=$2, salt=$3, hash=$4, role=$5 WHERE nick=$1',
+                [nick, display, salt, hash, role]),
+            saveStats: (nick, k, d, g) => pool.query(
+                'UPDATE accounts SET kills=$2, deaths=$3, games=$4 WHERE nick=$1', [nick, k, d, g]),
+            addSession: (th, nick) => pool.query(
+                'INSERT INTO sessions(th,nick,created) VALUES($1,$2,$3)', [th, nick, Date.now()]),
+            getSession: async th => ((await pool.query('SELECT nick FROM sessions WHERE th=$1', [th])).rows[0] || {}).nick || null,
+            delSession: th => pool.query('DELETE FROM sessions WHERE th=$1', [th]),
+            count: async () => +(await pool.query('SELECT COUNT(*) FROM accounts')).rows[0].count,
+        };
     }
-    rooms.delete(code);
-  } else {
-    io.to(code).emit("room:players", roomInfo(room));
-    if (room.players.size === 0) rooms.delete(code);
-  }
+
+    // Fallback: JSON file. Render's free disk is wiped on redeploy and restart.
+    console.warn('[store] DATABASE_URL is not set: accounts are kept in a file and WILL BE LOST on restart');
+    const file = path.join(__dirname, 'accounts.json');
+    let db = { accounts: {}, sessions: {} };
+    try { db = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { /* first start */ }
+    let timer = null;
+    const save = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => fs.writeFile(file, JSON.stringify(db), () => {}), 500);
+    };
+    return {
+        getAcc: async nick => db.accounts[nick] || null,
+        createAcc: async a => { db.accounts[a.nick] = { ...a, kills: 0, deaths: 0, games: 0 }; save(); },
+        setAuth: async (nick, display, salt, hash, role) => {
+            Object.assign(db.accounts[nick], { display, salt, hash, role }); save();
+        },
+        saveStats: async (nick, k, d, g) => {
+            Object.assign(db.accounts[nick], { kills: k, deaths: d, games: g }); save();
+        },
+        addSession: async (th, nick) => { db.sessions[th] = nick; save(); },
+        getSession: async th => db.sessions[th] || null,
+        delSession: async th => { delete db.sessions[th]; save(); },
+        count: async () => Object.keys(db.accounts).length,
+    };
 }
 
-io.on("connection", socket => {
-  socket.data.roomCode = null;
-  socket.data.lastGameMsg = 0;
-
-  socket.on("room:create", ({ name } = {}, ack = () => {}) => {
-    leaveRoom(socket);
-    const code = makeCode();
-    const room = { code, hostId: socket.id, players: new Map() };
-    room.players.set(socket.id, { id: socket.id, name: safeName(name) });
-    rooms.set(code, room);
-    socket.join(code);
-    socket.data.roomCode = code;
-    ack({ ok: true, ...roomInfo(room), isHost: true });
-  });
-
-  socket.on("room:join", ({ code, name } = {}, ack = () => {}) => {
-    leaveRoom(socket);
-    code = String(code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
-    const room = rooms.get(code);
-    if (!room) return ack({ ok: false, error: "ROOM_NOT_FOUND" });
-    if (room.players.size >= MAX_PLAYERS) return ack({ ok: false, error: "ROOM_FULL" });
-    room.players.set(socket.id, { id: socket.id, name: safeName(name) });
-    socket.join(code);
-    socket.data.roomCode = code;
-    ack({ ok: true, ...roomInfo(room), isHost: false });
-    io.to(code).emit("room:players", roomInfo(room));
-    socket.to(code).emit("room:player_joined", { id: socket.id, name: safeName(name) });
-  });
-
-  // Game packets retain the existing compact Bots Strike message format.
-  // The room host remains simulation authority in this first migration stage.
-  socket.on("game:message", packet => {
-    const code = socket.data.roomCode;
-    const room = rooms.get(code);
-    if (!room || !packet || typeof packet !== "object") return;
-    const now = Date.now();
-    if (now - socket.data.lastGameMsg < 12) return;
-    socket.data.lastGameMsg = now;
-    const payload = JSON.stringify(packet);
-    if (payload.length > 12000) return;
-    socket.to(code).emit("game:message", packet);
-  });
-
-  socket.on("room:leave", () => leaveRoom(socket));
-  socket.on("disconnect", () => leaveRoom(socket));
+// ---------- helpers ----------
+const NICK_RE = /^[a-z0-9_]{3,16}$/;
+const profile = (a, token) => ({
+    nick: a.nick,
+    name: a.display,
+    role: a.role,
+    pf: { kills: a.kills, deaths: a.deaths, games: a.games },
+    ...(token ? { token } : {}),
 });
 
-const port = Number(process.env.PORT || 3000);
-httpServer.listen(port, "0.0.0.0", () => {
-  console.log(`Bots Strike server listening on ${port}`);
-});
+const fails = new Map(); // ip -> { n, t }
+const WINDOW = 10 * 60 * 1000;
+const ipOf = s => {
+    const x = s.handshake.headers['x-forwarded-for'];
+    return (x ? String(x).split(',')[0].trim() : s.handshake.address) || '?';
+};
+const isBlocked = ip => {
+    const f = fails.get(ip);
+    return !!f && f.n >= 8 && Date.now() - f.t < WINDOW;
+};
+const addFail = ip => {
+    const f = fails.get(ip);
+    if (!f || Date.now() - f.t > WINDOW) fails.set(ip, { n: 1, t: Date.now() });
+    else { f.n++; f.t = Date.now(); }
+};
+
+// ---------- main ----------
+async function main() {
+    const store = await initStore();
+
+    // developer account from environment variables
+    if (DEV_NICK && DEV_PASS) {
+        const key = DEV_NICK.toLowerCase();
+        if (!NICK_RE.test(key) || DEV_PASS.length < 6) {
+            console.error('[dev] DEV_NICK / DEV_PASS are invalid (nick 3-16 a-z0-9_, password 6+ chars)');
+        } else {
+            const cur = await store.getAcc(key);
+            if (!cur) {
+                const { salt, hash } = await hashPw(DEV_PASS);
+                await store.createAcc({ nick: key, display: DEV_NICK, salt, hash, role: 'dev' });
+                console.log('[dev] developer account created:', DEV_NICK);
+            } else if (cur.role !== 'dev' || cur.display !== DEV_NICK || !(await checkPw(DEV_PASS, cur))) {
+                const { salt, hash } = await hashPw(DEV_PASS);
+                await store.setAuth(key, DEV_NICK, salt, hash, 'dev');
+                console.log('[dev] developer account updated:', DEV_NICK);
+            }
+        }
+    } else {
+        console.warn('[dev] DEV_NICK / DEV_PASS are not set: no developer account');
+    }
+
+    const gameFile = path.join(__dirname, 'index.html');
+    const server = http.createServer((req, res) => {
+        const url = (req.url || '/').split('?')[0];
+        if (url === '/health') {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            return res.end('ok');
+        }
+        if ((url === '/' || url === '/index.html') && fs.existsSync(gameFile)) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+            return fs.createReadStream(gameFile).pipe(res);
+        }
+        if (url === '/') {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+            return res.end('Bots Strike server is running');
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not found');
+    });
+
+    const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 1e5 });
+    const rooms = new Map(); // code -> { name, host, map, n, ts }
+
+    const auth = async token => {
+        if (typeof token !== 'string' || token.length < 20 || token.length > 200) throw E('LOGIN');
+        const nick = await store.getSession(sha(token));
+        if (!nick) throw E('LOGIN');
+        const acc = await store.getAcc(nick);
+        if (!acc) throw E('LOGIN');
+        return acc;
+    };
+
+    const newSession = async acc => {
+        const token = crypto.randomBytes(32).toString('hex');
+        await store.addSession(sha(token), acc.nick);
+        return token;
+    };
+
+    io.on('connection', socket => {
+        // wraps a handler: always answers through the ack callback
+        const on = (ev, fn) => socket.on(ev, async (data, cb) => {
+            if (typeof cb !== 'function') cb = () => {};
+            try {
+                cb(await fn(data && typeof data === 'object' ? data : {}));
+            } catch (e) {
+                if (!e.code) console.error('[error]', ev, e);
+                cb({ error: e.code || 'SERVER' });
+            }
+        });
+
+        on('acc:register', async d => {
+            const ip = ipOf(socket);
+            if (isBlocked(ip)) throw E('LOCK');
+            const nick = String(d.nick || '').trim().toLowerCase();
+            const pass = String(d.pass || '');
+            if (!NICK_RE.test(nick)) throw E('NICK');
+            if (pass.length < 6 || pass.length > 64) throw E('PASS');
+            if (await store.getAcc(nick)) throw E('EXISTS');
+            const { salt, hash } = await hashPw(pass);
+            const acc = { nick, display: nick, salt, hash, role: 'player', kills: 0, deaths: 0, games: 0 };
+            try { await store.createAcc(acc); } catch (_) { throw E('EXISTS'); }
+            return profile(acc, await newSession(acc));
+        });
+
+        on('acc:login', async d => {
+            const ip = ipOf(socket);
+            if (isBlocked(ip)) throw E('LOCK');
+            const nick = String(d.nick || '').trim().toLowerCase();
+            const pass = String(d.pass || '');
+            const acc = NICK_RE.test(nick) ? await store.getAcc(nick) : null;
+            if (!acc || pass.length > 64 || !(await checkPw(pass, acc))) {
+                addFail(ip);
+                throw E('BAD');
+            }
+            fails.delete(ip);
+            return profile(acc, await newSession(acc));
+        });
+
+        on('acc:resume', async d => profile(await auth(d.token)));
+
+        on('acc:logout', async d => {
+            if (typeof d.token === 'string') await store.delSession(sha(d.token));
+            return { ok: true };
+        });
+
+        on('acc:save', async d => {
+            const acc = await auth(d.token);
+            // statistics only grow, and not by more than 500 per save
+            const fix = (v, old) => {
+                v = Math.floor(+v);
+                if (!Number.isFinite(v) || v < old) return old;
+                return Math.min(v, old + 500);
+            };
+            const k = fix(d.kills, acc.kills), de = fix(d.deaths, acc.deaths), g = fix(d.games, acc.games);
+            await store.saveStats(acc.nick, k, de, g);
+            return { ok: true };
+        });
+
+        on('room:set', async d => {
+            const acc = await auth(d.token);
+            const code = String(d.code || '');
+            if (!/^[A-Za-z0-9_-]{1,16}$/.test(code)) throw E('ROOM');
+            rooms.set(code, {
+                code,
+                name: String(d.name || '').slice(0, 40),
+                host: acc.display,
+                map: String(d.map === undefined ? '' : d.map).slice(0, 30),
+                n: Math.max(1, Math.min(32, Math.floor(+d.n) || 1)),
+                ts: Date.now(),
+            });
+            return { ok: true };
+        });
+
+        on('room:del', async d => {
+            const acc = await auth(d.token);
+            const r = rooms.get(String(d.code || ''));
+            if (r && r.host === acc.display) rooms.delete(r.code);
+            return { ok: true };
+        });
+
+        on('room:list', async () => {
+            const now = Date.now();
+            for (const [c, r] of rooms) if (now - r.ts > 60000) rooms.delete(c);
+            return { rooms: [...rooms.values()].map(({ ts, ...r }) => r).slice(0, 50) };
+        });
+
+        on('dev:announce', async d => {
+            const acc = await auth(d.token);
+            if (acc.role !== 'dev') throw E('DENY');
+            const text = String(d.text || '').trim().slice(0, 200);
+            if (!text) throw E('EMPTY');
+            io.emit('announce', text);
+            return { ok: true };
+        });
+
+        on('dev:stats', async d => {
+            const acc = await auth(d.token);
+            if (acc.role !== 'dev') throw E('DENY');
+            return { accounts: await store.count(), online: io.engine.clientsCount, rooms: rooms.size };
+        });
+    });
+
+    server.listen(PORT, () => console.log('Bots Strike server listening on port', PORT));
+}
+
+process.on('unhandledRejection', e => console.error('[unhandledRejection]', e));
+main().catch(e => { console.error('Startup failed:', e); process.exit(1); });
