@@ -48,6 +48,7 @@ async function initStore() {
             nick TEXT PRIMARY KEY, display TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'player', kills INT NOT NULL DEFAULT 0,
             deaths INT NOT NULL DEFAULT 0, games INT NOT NULL DEFAULT 0, created BIGINT NOT NULL)`);
+        await pool.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE');
         await pool.query(`CREATE TABLE IF NOT EXISTS sessions (
             th TEXT PRIMARY KEY, nick TEXT NOT NULL REFERENCES accounts(nick) ON DELETE CASCADE,
             created BIGINT NOT NULL)`);
@@ -67,6 +68,11 @@ async function initStore() {
             getSession: async th => ((await pool.query('SELECT nick FROM sessions WHERE th=$1', [th])).rows[0] || {}).nick || null,
             delSession: th => pool.query('DELETE FROM sessions WHERE th=$1', [th]),
             count: async () => +(await pool.query('SELECT COUNT(*) FROM accounts')).rows[0].count,
+            list: async q => (await pool.query(
+                'SELECT nick,display,role,kills,deaths,games,banned,created FROM accounts WHERE position($1 in nick) > 0 ORDER BY created DESC LIMIT 50',
+                [q])).rows.map(r => ({ ...r, created: +r.created })),
+            setBanned: (nick, b) => pool.query('UPDATE accounts SET banned=$2 WHERE nick=$1', [nick, !!b]),
+            delSessionsOf: nick => pool.query('DELETE FROM sessions WHERE nick=$1', [nick]),
         };
     }
 
@@ -82,7 +88,7 @@ async function initStore() {
     };
     return {
         getAcc: async nick => db.accounts[nick] || null,
-        createAcc: async a => { db.accounts[a.nick] = { ...a, kills: 0, deaths: 0, games: 0 }; save(); },
+        createAcc: async a => { db.accounts[a.nick] = { ...a, kills: 0, deaths: 0, games: 0, banned: false, created: Date.now() }; save(); },
         setAuth: async (nick, display, salt, hash, role) => {
             Object.assign(db.accounts[nick], { display, salt, hash, role }); save();
         },
@@ -93,6 +99,14 @@ async function initStore() {
         getSession: async th => db.sessions[th] || null,
         delSession: async th => { delete db.sessions[th]; save(); },
         count: async () => Object.keys(db.accounts).length,
+        list: async q => Object.values(db.accounts).filter(a => a.nick.includes(q))
+            .sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 50)
+            .map(a => ({ nick: a.nick, display: a.display, role: a.role, kills: a.kills, deaths: a.deaths, games: a.games, banned: !!a.banned, created: a.created || 0 })),
+        setBanned: async (nick, b) => { db.accounts[nick].banned = !!b; save(); },
+        delSessionsOf: async nick => {
+            for (const th of Object.keys(db.sessions)) if (db.sessions[th] === nick) delete db.sessions[th];
+            save();
+        },
     };
 }
 
@@ -175,8 +189,11 @@ async function main() {
         if (!nick) throw E('LOGIN');
         const acc = await store.getAcc(nick);
         if (!acc) throw E('LOGIN');
+        if (acc.banned) throw E('BANNED');
         return acc;
     };
+
+    const online = new Map(); // nick -> Set(sockets)
 
     const newSession = async acc => {
         const token = crypto.randomBytes(32).toString('hex');
@@ -185,6 +202,16 @@ async function main() {
     };
 
     io.on('connection', socket => {
+        const bind = acc => {
+            if (socket.nick && online.has(socket.nick)) online.get(socket.nick).delete(socket);
+            socket.nick = acc.nick;
+            if (!online.has(acc.nick)) online.set(acc.nick, new Set());
+            online.get(acc.nick).add(socket);
+        };
+        socket.on('disconnect', () => {
+            if (socket.nick && online.has(socket.nick)) online.get(socket.nick).delete(socket);
+        });
+
         // wraps a handler: always answers through the ack callback
         const on = (ev, fn) => socket.on(ev, async (data, cb) => {
             if (typeof cb !== 'function') cb = () => {};
@@ -207,6 +234,7 @@ async function main() {
             const { salt, hash } = await hashPw(pass);
             const acc = { nick, display: nick, salt, hash, role: 'player', kills: 0, deaths: 0, games: 0 };
             try { await store.createAcc(acc); } catch (_) { throw E('EXISTS'); }
+            bind(acc);
             return profile(acc, await newSession(acc));
         });
 
@@ -221,10 +249,16 @@ async function main() {
                 throw E('BAD');
             }
             fails.delete(ip);
+            if (acc.banned) throw E('BANNED');
+            bind(acc);
             return profile(acc, await newSession(acc));
         });
 
-        on('acc:resume', async d => profile(await auth(d.token)));
+        on('acc:resume', async d => {
+            const acc = await auth(d.token);
+            bind(acc);
+            return profile(acc);
+        });
 
         on('acc:logout', async d => {
             if (typeof d.token === 'string') await store.delSession(sha(d.token));
@@ -279,6 +313,29 @@ async function main() {
             if (!text) throw E('EMPTY');
             io.emit('announce', text);
             return { ok: true };
+        });
+
+        on('dev:list', async d => {
+            const me = await auth(d.token);
+            if (me.role !== 'dev') throw E('DENY');
+            const q = String(d.q || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 16);
+            return { accounts: await store.list(q), total: await store.count() };
+        });
+
+        on('dev:ban', async d => {
+            const me = await auth(d.token);
+            if (me.role !== 'dev') throw E('DENY');
+            const nick = String(d.nick || '').trim().toLowerCase();
+            const target = NICK_RE.test(nick) ? await store.getAcc(nick) : null;
+            if (!target) throw E('NOUSER');
+            if (target.role === 'dev') throw E('DENY');
+            const banned = !!d.banned;
+            await store.setBanned(nick, banned);
+            if (banned) {
+                await store.delSessionsOf(nick);
+                for (const s of online.get(nick) || []) s.emit('banned');
+            }
+            return { ok: true, nick, banned };
         });
 
         on('dev:stats', async d => {
